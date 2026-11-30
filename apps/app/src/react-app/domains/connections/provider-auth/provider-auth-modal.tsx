@@ -55,6 +55,7 @@ import type {
   ProviderAuthProvider,
   ProviderOAuthStartResult,
 } from "./store";
+import { extractOAuthRedirectCode } from "./oauth-redirect-code";
 
 type ProviderAuthEntry = {
   id: string;
@@ -174,6 +175,16 @@ export default function ProviderAuthModal(props: ProviderAuthModalProps) {
     const label = method.label.toLowerCase();
     return method.type === "oauth" && (label.includes("headless") || label.includes("device"));
   };
+
+  const isOpenAiRedirectPasteMethod = (method: ProviderAuthMethod) =>
+    !isDesktopRuntime() && method.type === "oauth" && /sign in with chatgpt/i.test(method.label);
+
+  const isOpenAiRedirectPasteSession = Boolean(
+    oauthSession
+    && oauthSession.providerId === "openai"
+    && !isDesktopRuntime()
+    && /sign in with chatgpt/i.test(oauthSession.methodLabel),
+  );
 
   const isOpenAiProvider = (id: string, fallbackName?: string) => {
     const normalizedId = id.trim().toLowerCase();
@@ -571,6 +582,12 @@ export default function ProviderAuthModal(props: ProviderAuthModalProps) {
       };
       setOauthSession(nextSession);
 
+      if (isOpenAiRedirectPasteMethod(selectedMethod)) {
+        await openOauthUrl(started.authorization.url);
+        setView("oauth-code");
+        return;
+      }
+
       if (started.authorization.method === "code") {
         await openOauthUrl(started.authorization.url);
         setView("oauth-code");
@@ -679,7 +696,17 @@ export default function ProviderAuthModal(props: ProviderAuthModalProps) {
 
     const trimmed = oauthCodeInput.trim();
     if (!trimmed) {
-      setLocalError("Authorization code is required.");
+      setLocalError(isOpenAiRedirectPasteSession ? "Redirect URL is required." : "Authorization code is required.");
+      return;
+    }
+
+    if (isOpenAiRedirectPasteSession) {
+      const parsed = extractOAuthRedirectCode(oauthSession.authorization.url, trimmed);
+      if (!parsed.ok) {
+        setLocalError(parsed.error);
+        return;
+      }
+      await submitOauth(selectedEntry.id, oauthSession.methodIndex, parsed.code);
       return;
     }
 
@@ -720,6 +747,7 @@ export default function ProviderAuthModal(props: ProviderAuthModalProps) {
   const submittingLabel = () => {
     if (!props.submitting) return null;
     if (resolvedView === "api") return "Saving API key...";
+    if (resolvedView === "oauth-code" && isOpenAiRedirectPasteSession) return "Verifying redirect URL...";
     if (resolvedView === "oauth-code") return "Verifying authorization code...";
     if (resolvedView === "oauth-auto") return "Waiting for OAuth confirmation...";
     return "Opening authentication...";
@@ -1074,25 +1102,40 @@ export default function ProviderAuthModal(props: ProviderAuthModalProps) {
                   <div className="flex items-center justify-between gap-4">
                     <div>
                       <div className="text-sm font-medium text-gray-12">{selectedEntry.name}</div>
-                      <div className="text-xs text-gray-10 mt-1">Finish OAuth by pasting the authorization code.</div>
+                      <div className="text-xs text-gray-10 mt-1">
+                        {isOpenAiRedirectPasteSession
+                          ? "Finish ChatGPT sign-in by pasting the browser redirect address."
+                          : "Finish OAuth by pasting the authorization code."}
+                      </div>
                     </div>
                     <Button variant="outline" onClick={handleBack} disabled={actionDisabled}>
                       Back
                     </Button>
                   </div>
-                  <div className="text-xs text-gray-9">
-                    Complete sign-in in your browser, then paste the code here.
-                  </div>
-                  {oauthInstructions ? (
+                  {isOpenAiRedirectPasteSession ? (
+                    <div className="space-y-2 text-xs text-gray-9">
+                      <div>Approve sign-in in the browser tab we opened.</div>
+                      <div>
+                        The page will try to open a private loopback address and show a connection error.
+                        That is expected here. Copy the full address from the address bar and paste it below.
+                      </div>
+                      <div>Only the one-time code in that address is sent to OpenCode.</div>
+                    </div>
+                  ) : (
+                    <div className="text-xs text-gray-9">
+                      Complete sign-in in your browser, then paste the code here.
+                    </div>
+                  )}
+                  {!isOpenAiRedirectPasteSession && oauthInstructions ? (
                     <div className="rounded-lg border border-gray-6/60 bg-gray-1/60 px-3 py-2 text-[11px] text-gray-9 font-mono break-all">
                       {oauthInstructions}
                     </div>
                   ) : null}
                   <TextInput
                     className="text-base lg:text-sm"
-                    label="Authorization code"
+                    label={isOpenAiRedirectPasteSession ? "Redirect URL" : "Authorization code"}
                     type="text"
-                    placeholder="Paste code"
+                    placeholder={isOpenAiRedirectPasteSession ? "Paste the full browser address" : "Paste code"}
                     value={oauthCodeInput}
                     onChange={(event) => {
                       setOauthCodeInput(event.currentTarget.value);

@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { createOpenworkServerClient } from "../src/app/lib/openwork-server";
 import { createClientV2 } from "../src/app/lib/opencode-v2-adapter";
 import { createProviderAuthStore } from "../src/react-app/domains/connections/provider-auth/store";
+import { extractOAuthRedirectCode } from "../src/react-app/domains/connections/provider-auth/oauth-redirect-code";
 import { getReactQueryClient } from "../src/react-app/infra/query-client";
 
 // #6283: when the engine cannot list provider sign-in methods (for example a
@@ -142,4 +143,17 @@ test("web runtime keeps device consent and hides loopback-only OpenAI methods", 
     store.dispose();
     fetchSpy.mockRestore();
   }
+});
+
+test("remote ChatGPT redirect paste extracts only the matching one-time code", () => {
+  const authorization = "https://auth.openai.com/api/accounts/authorize?state=expected-state&redirect_uri=http%3A%2F%2F127.0.0.1%3A37121%2Fauth%2Fcallback";
+  const pasted = "http://127.0.0.1:37121/auth/callback?code=synthetic-code&state=expected-state";
+  expect(extractOAuthRedirectCode(authorization, pasted)).toEqual({ ok: true, code: "synthetic-code" });
+});
+
+test("remote ChatGPT redirect paste rejects a foreign callback or state", () => {
+  const authorization = "https://auth.openai.com/api/accounts/authorize?state=expected-state&redirect_uri=http%3A%2F%2F127.0.0.1%3A37121%2Fauth%2Fcallback";
+  expect(extractOAuthRedirectCode(authorization, "http://127.0.0.1:9999/auth/callback?code=synthetic-code&state=expected-state").ok).toBe(false);
+  expect(extractOAuthRedirectCode(authorization, "http://127.0.0.1:37121/auth/callback?code=synthetic-code&state=other-state").ok).toBe(false);
+  expect(extractOAuthRedirectCode(authorization, "http://127.0.0.1:37121/auth/callback?state=expected-state").ok).toBe(false);
 });
