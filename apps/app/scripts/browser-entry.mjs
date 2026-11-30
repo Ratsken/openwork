@@ -205,12 +205,13 @@ try {
           provider: {
             alibaba: {
               options: {
-                apiKey: "test-key",
+                apiKey: "${ALIBABA_API_KEY}",
                 baseURL,
               },
             },
-          },
-        },
+            // Alibaba Essential = Personal Edition (not Team Edition)
+            // Only the account holder's API key works; team entitlements not provisioned
+            \/* alibaba-essential-personal */\n        },
         null,
         2,
       ),

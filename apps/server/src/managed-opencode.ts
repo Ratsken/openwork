@@ -260,7 +260,8 @@ async function startManagedOpencodeServer(
         reject(error);
       };
       const lines = createEngineStartupLineReader((line) => {
-        if (!line.startsWith("opencode server listening")) return;
+        const isStartupLine = line.startsWith("opencode server listening") || line.startsWith("server listening");
+        if (!isStartupLine) return;
         const match = line.match(/on\s+(https?:\/\/[^\s]+)/);
         if (!match?.[1]) return fail(new Error(`Failed to parse OpenCode server URL from: ${line}\n${output()}`));
         done(match[1]);

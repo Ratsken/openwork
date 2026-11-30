@@ -9,6 +9,7 @@ import type {
   PermissionRequest,
   PermissionV2Request,
   Provider,
+  ProviderAuthAuthorization,
   ProviderListResponse,
   QuestionRequest,
   ReasoningPart,
@@ -3079,6 +3080,240 @@ export function createClientV2(
 
   const OPENWORK_PROVIDER_NAMES: Record<string, string> = { "claude-agent": "Claude Code" };
 
+  type V2IntegrationMethod = {
+    type: string;
+    id?: string;
+    label?: string;
+  };
+
+  type V2IntegrationConnection = {
+    id?: string;
+    type?: string;
+  };
+
+  type V2Integration = {
+    id: string;
+    name?: string;
+    methods: V2IntegrationMethod[];
+    connections: V2IntegrationConnection[];
+  };
+
+  const mapV2Integration = (value: unknown): V2Integration | null => {
+    const id = readString(value, "id");
+    if (!id) return null;
+    const source = isRecord(value) && Array.isArray(value.methods) ? value.methods : [];
+    const methods = source.flatMap((method): V2IntegrationMethod[] => {
+      const type = readString(method, "type");
+      if (!type) return [];
+      const methodID = readString(method, "id");
+      const label = readString(method, "label");
+      return [{ type, ...(methodID ? { id: methodID } : {}), ...(label ? { label } : {}) }];
+    });
+    const rawConnections = isRecord(value) && Array.isArray(value.connections) ? value.connections : [];
+    const connections = rawConnections.flatMap((connection): V2IntegrationConnection[] => {
+      const connectionID = readString(connection, "id");
+      return connectionID ? [{ id: connectionID, type: readString(connection, "type") ?? "" }] : [];
+    });
+    const name = readString(value, "name");
+    return { id, ...(name ? { name } : {}), methods, connections };
+  };
+
+  const selectableAuthMethods = (integration: V2Integration): V2IntegrationMethod[] =>
+    integration.methods.filter((method) => method.type === "key"
+      || (method.type === "oauth" && Boolean(method.id)));
+
+  const providerAuthMethods = (integration: V2Integration): { type: "oauth" | "api"; label: string }[] =>
+    selectableAuthMethods(integration).map((method) => method.type === "key"
+      ? { type: "api" as const, label: method.label ?? "API key" }
+      : { type: "oauth" as const, label: method.label ?? method.id ?? "Sign in" });
+
+  const integrationAttempts = new Map<string, string>();
+  const integrationAttemptKey = (providerID: string, methodIndex: number) => `${providerID}\u0000${methodIndex}`;
+
+  const integrationFailure = (
+    name: string,
+    message: string,
+    status = 400,
+  ): TransportResult => ({
+    payload: { name, message },
+    request: new Request(`${baseUrl}/api/integration`),
+    response: new Response(null, { status }),
+  });
+
+  const readIntegration = async (
+    providerID: string,
+    options?: RequestOptions,
+  ): Promise<{ result: TransportResult; integration: V2Integration | null }> => {
+    const result = await request("GET", `/api/integration/${encodeURIComponent(providerID)}`, undefined, options?.signal);
+    if (!result.response.ok) return { result, integration: null };
+    return { result, integration: mapV2Integration(responseData(result.payload)) };
+  };
+
+  const listIntegrations = async (options?: RequestOptions): Promise<TransportResult> =>
+    request("GET", "/api/integration", undefined, options?.signal);
+
+  const removeIntegrationCredentials = async (
+    providerID: string,
+    options?: RequestOptions,
+  ): Promise<FieldsResult<boolean>> => {
+    if (!providerID) return failedResult(integrationFailure("ProviderAuthProviderMissing", "Choose a provider to disconnect."));
+    const { result, integration } = await readIntegration(providerID, options);
+    if (!integration) return failedResult(result);
+    for (const connection of integration.connections) {
+      if (connection.type !== "credential" || !connection.id) continue;
+      const removed = await request("DELETE", `/api/credential/${encodeURIComponent(connection.id)}`, undefined, options?.signal);
+      if (!removed.response.ok) return failedResult(removed);
+    }
+    return successfulResult(result, true);
+  };
+
+  const providerAuth = async (
+    _parameters?: DirectoryParameters,
+    options?: RequestOptions,
+  ): Promise<FieldsResult<Record<string, { type: "oauth" | "api"; label: string }[]>>> => {
+    const result = await listIntegrations(options);
+    if (!result.response.ok) return failedResult(result);
+    const methods: Record<string, { type: "oauth" | "api"; label: string }[]> = {};
+    for (const entry of responseItems(result.payload)) {
+      const integration = mapV2Integration(entry);
+      if (!integration) continue;
+      const listed = providerAuthMethods(integration);
+      if (listed.length > 0) methods[integration.id] = listed;
+    }
+    return successfulResult(result, methods);
+  };
+
+  const authorizeProviderOauth = async (
+    parameters: { providerID: string; method: number },
+    options?: RequestOptions,
+  ): Promise<FieldsResult<ProviderAuthAuthorization>> => {
+    const providerID = parameters.providerID?.trim();
+    if (!providerID) return failedResult(integrationFailure("ProviderAuthProviderMissing", "Choose a provider to connect."));
+    const { result, integration } = await readIntegration(providerID, options);
+    if (!integration) return failedResult(result);
+    const selected = selectableAuthMethods(integration)[parameters.method];
+    if (!selected || selected.type !== "oauth" || !selected.id) {
+      return failedResult(integrationFailure("ProviderAuthMethodNotFound", `${providerID} no longer offers that sign-in method.`, 404));
+    }
+    const started = await request(
+      "POST",
+      `/api/integration/${encodeURIComponent(providerID)}/connect/oauth`,
+      { methodID: selected.id },
+      options?.signal,
+    );
+    if (!started.response.ok) return failedResult(started);
+    const attempt = responseData(started.payload);
+    const attemptID = readString(attempt, "attemptID");
+    const url = readString(attempt, "url");
+    if (!attemptID || !url) return failedResult({ ...started, payload: { name: "InvalidV2IntegrationAttempt" } });
+    integrationAttempts.set(integrationAttemptKey(providerID, parameters.method), attemptID);
+    const paste = isRecord(attempt) && attempt.paste === true;
+    return successfulResult(started, {
+      url,
+      method: paste || readString(attempt, "mode") === "code" ? "code" : "auto",
+      instructions: readString(attempt, "instructions") ?? "",
+    });
+  };
+
+  const readOauthAttempt = async (
+    providerID: string,
+    attemptID: string,
+    options?: RequestOptions,
+  ): Promise<{ result: TransportResult; status?: string; message?: string }> => {
+    const result = await request(
+      "GET",
+      `/api/integration/${encodeURIComponent(providerID)}/connect/oauth/${encodeURIComponent(attemptID)}`,
+      undefined,
+      options?.signal,
+    );
+    const data = result.response.ok ? responseData(result.payload) : undefined;
+    return { result, status: readString(data, "status"), message: readString(data, "message") };
+  };
+
+  const settleOauthAttempt = (
+    key: string,
+    attempt: { result: TransportResult; status?: string; message?: string },
+  ): FieldsResult<boolean> => {
+    if (attempt.status === "complete") {
+      integrationAttempts.delete(key);
+      return successfulResult(attempt.result, true);
+    }
+    if (attempt.status === "pending") return successfulResult(attempt.result, false);
+    integrationAttempts.delete(key);
+    const expired = attempt.status === "expired";
+    return failedResult({
+      ...attempt.result,
+      payload: {
+        name: expired ? "ProviderAuthOauthExpired" : "ProviderAuthOauthFailed",
+        message: attempt.message ?? (expired
+          ? "The sign-in attempt expired. Start again."
+          : "The provider rejected the sign-in. Start again."),
+      },
+    });
+  };
+
+  const completeProviderOauth = async (
+    parameters: { providerID: string; method: number; code?: string },
+    options?: RequestOptions,
+  ): Promise<FieldsResult<boolean>> => {
+    const providerID = parameters.providerID?.trim();
+    if (!providerID) return failedResult(integrationFailure("ProviderAuthProviderMissing", "Choose a provider to connect."));
+    const key = integrationAttemptKey(providerID, parameters.method);
+    const attemptID = integrationAttempts.get(key);
+    if (!attemptID) {
+      const { result, integration } = await readIntegration(providerID, options);
+      if (!integration) return failedResult(result);
+      if (integration.connections.some((connection) => connection.type === "credential")) {
+        return successfulResult(result, true);
+      }
+      return failedResult({ ...result, payload: { name: "ProviderAuthOauthMissing", message: "Start the sign-in again." } });
+    }
+    const code = parameters.code?.trim();
+    if (code) {
+      const completed = await request(
+        "POST",
+        `/api/integration/${encodeURIComponent(providerID)}/connect/oauth/${encodeURIComponent(attemptID)}/complete`,
+        { code },
+        options?.signal,
+      );
+      if (!completed.response.ok) return failedResult(completed);
+      const deadline = Date.now() + 10_000;
+      for (;;) {
+        const attempt = await readOauthAttempt(providerID, attemptID, options);
+        if (!attempt.result.response.ok) return failedResult(attempt.result);
+        if (attempt.status !== "pending") return settleOauthAttempt(key, attempt);
+        if (Date.now() >= deadline) return successfulResult(attempt.result, true);
+        await new Promise((resolve) => setTimeout(resolve, 400));
+      }
+    }
+    const attempt = await readOauthAttempt(providerID, attemptID, options);
+    if (!attempt.result.response.ok) return failedResult(attempt.result);
+    return settleOauthAttempt(key, attempt);
+  };
+
+  const providerAuthStore = {
+    set: async (
+      parameters: { providerID: string; auth?: { type?: string; key?: string } | null },
+      options?: RequestOptions,
+    ): Promise<FieldsResult<boolean>> => {
+      const providerID = parameters.providerID?.trim();
+      if (!providerID) return failedResult(integrationFailure("ProviderAuthProviderMissing", "Choose a provider to connect."));
+      if (!parameters.auth) return removeIntegrationCredentials(providerID, options);
+      if (parameters.auth.type !== "api" || typeof parameters.auth.key !== "string" || !parameters.auth.key.trim()) {
+        return failedResult(integrationFailure("UnsupportedProviderAuth", "This provider uses its own sign-in, not an API key."));
+      }
+      const result = await request(
+        "POST",
+        `/api/integration/${encodeURIComponent(providerID)}/connect/key`,
+        { key: parameters.auth.key.trim() },
+        options?.signal,
+      );
+      return result.response.ok ? successfulResult(result, true) : failedResult(result);
+    },
+    remove: (parameters: { providerID: string }, options?: RequestOptions) =>
+      removeIntegrationCredentials(parameters.providerID?.trim() ?? "", options),
+  };
+
   const listProviders = async (
     _parameters: DirectoryParameters = {},
     options?: RequestOptions,
@@ -3182,7 +3417,13 @@ export function createClientV2(
     },
     provider: {
       list: (parameters?: DirectoryParameters, options?: RequestOptions) => listProviders(parameters, options),
+      auth: providerAuth,
+      oauth: {
+        authorize: authorizeProviderOauth,
+        callback: completeProviderOauth,
+      },
     },
+    auth: providerAuthStore,
     app: {
       agents: async (
         _parameters: DirectoryParameters = {},
@@ -3259,7 +3500,14 @@ export function createClientV2(
   Object.assign(compatibilityClient.global, adapter.global);
   Object.assign(compatibilityClient.session, adapter.session);
   Object.assign(compatibilityClient.config, adapter.config);
-  Object.assign(compatibilityClient.provider, adapter.provider);
+  Object.assign(compatibilityClient.provider, { list: adapter.provider.list, auth: adapter.provider.auth });
+  Object.defineProperty(compatibilityClient.provider, "oauth", {
+    value: adapter.provider.oauth,
+    configurable: true,
+    enumerable: true,
+    writable: true,
+  });
+  Object.assign(compatibilityClient.auth, adapter.auth);
   Object.assign(compatibilityClient.app, adapter.app);
   Object.assign(compatibilityClient.command, adapter.command);
   Object.assign(compatibilityClient.permission, adapter.permission);

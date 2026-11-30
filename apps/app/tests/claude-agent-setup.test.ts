@@ -64,16 +64,24 @@ function fixture(input: { workspace?: string | null; legacyFails?: boolean; unce
       return new Response(null, { status: 204 });
     }
     if (path.endsWith("/api/integration")) {
+      // The adapter reads provider sign-in methods here without a server token;
+      // the server client reads the Claude integration with one. Same v2 route.
+      if (input.legacyFails && request.headers.get("authorization") === null) {
+        return Response.json({ message: "Provider list unavailable" }, { status: 500 });
+      }
       initialized = true;
       if (pendingProbe !== null && --pendingProbe <= 0) finishProbe();
-      return Response.json({ data: [{ id: "unrelated-integration", methods: "unrelated shape" }, integration] });
+      return Response.json({ data: [
+        { id: "unrelated-integration", methods: "unrelated shape" },
+        integration,
+        { id: "anthropic", name: "Anthropic", methods: [{ type: "key" }], connections: [] },
+      ] });
     }
     if (path.endsWith("/integration/claude-agent")) return initialized ? Response.json({ data: integration }) : Response.json({ name: "IntegrationNotFoundError" }, { status: 404 });
     if (path.includes("/api/credential/") && request.method === "DELETE") {
       integration = { ...integration, connections: integration.connections.filter((connection) => connection.id !== decodeURIComponent(path.split("/").at(-1) ?? "")) };
       return new Response(null, { status: 204 });
     }
-    if (path.endsWith("/provider/auth")) return input.legacyFails ? Response.json({ message: "Legacy auth unavailable" }, { status: 500 }) : Response.json({ anthropic: [{ type: "api", label: "API key" }] });
     if (path.endsWith("/api/model")) {
       if (input.catalogFails) return Response.json({ message: "Catalog unavailable" }, { status: 500 });
       return Response.json({ data: modelsListed ? [{ id: "claude-sonnet-4-6", providerID: "claude-agent", name: "Claude Sonnet" }] : [] });
@@ -201,7 +209,7 @@ test("Claude Code is offered as a way to connect Anthropic, next to its API key,
     expect(failed.store.getSnapshot().providerAuthMethods.anthropic).toEqual([{ type: "external", label: "Claude Code" }]);
     expect(failed.store.getSnapshot().providerAuthProviders.find((provider) => provider.id === "anthropic")?.name).toBe("Anthropic");
     expect(failed.store.getSnapshot().providerAuthError).toContain("Other provider connections could not be loaded");
-    expect(failed.store.getSnapshot().providerAuthError).not.toContain("Legacy auth unavailable");
+    expect(failed.store.getSnapshot().providerAuthError).not.toContain("Provider list unavailable");
   } finally { failed.cleanup(); }
 });
 
@@ -264,14 +272,14 @@ test("blocking personal providers hides Claude Code and does not mutate stored c
   } finally { f.cleanup(); }
 });
 
-test("without a workspace Claude Code is not offered and no root integration endpoint is called", async () => {
+test("without a workspace Claude Code is not offered and its integration is never read", async () => {
   const f = fixture({ workspace: null });
   try {
     await f.store.openProviderAuthModal();
     expect(f.store.getSnapshot().claudeAgent).toBeUndefined();
     expect(f.store.getSnapshot().providerAuthMethods.anthropic).toEqual([{ type: "api", label: "API key", methodIndex: 0 }]);
     await expect(f.store.connectClaudeAgent()).rejects.toThrow("not available");
-    expect(f.requests.some((request) => request.url.includes("/api/integration"))).toBe(false);
+    expect(f.requests.some((request) => request.url.includes("/integration/claude-agent"))).toBe(false);
   } finally { f.cleanup(); }
 });
 
