@@ -1650,7 +1650,7 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
       merged[id] = providerMethods.filter((method) => {
         if (method.type !== "oauth") return true;
         const label = method.label.toLowerCase();
-        if (!isDesktopRuntime()) return /sign in with chatgpt/i.test(label);
+        if (!isDesktopRuntime()) return /sign in with chatgpt|device code/i.test(label);
         return !/headless|device/.test(label);
       });
     }

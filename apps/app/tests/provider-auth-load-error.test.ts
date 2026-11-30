@@ -115,3 +115,31 @@ test("without a workspace engine Connect still rejects so callers can open AI Pr
     engine.restore();
   }
 });
+
+test("web runtime keeps device consent and hides loopback-only OpenAI methods", async () => {
+  const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const request = input instanceof Request ? input : new Request(input, init);
+    const path = new URL(request.url).pathname;
+    if (path.endsWith("/api/integration")) {
+      return Response.json({ data: [{ id: "openai", name: "OpenAI", methods: [
+        { type: "key" },
+        { id: "chatgpt-token-sharing", type: "oauth", label: "Sign in with ChatGPT" },
+        { id: "chatgpt-browser", type: "oauth", label: "Codex browser (legacy)" },
+        { id: "chatgpt-headless", type: "oauth", label: "Codex device code (legacy)" },
+      ], connections: [] }] });
+    }
+    return Response.json({});
+  });
+  const store = createStore();
+  try {
+    await store.openProviderAuthModal();
+    expect(store.getSnapshot().providerAuthMethods.openai.map((method) => method.label)).toEqual([
+      "API key",
+      "Sign in with ChatGPT",
+      "Codex device code (legacy)",
+    ]);
+  } finally {
+    store.dispose();
+    fetchSpy.mockRestore();
+  }
+});

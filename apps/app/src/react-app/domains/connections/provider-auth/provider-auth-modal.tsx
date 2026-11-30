@@ -221,7 +221,8 @@ export default function ProviderAuthModal(props: ProviderAuthModalProps) {
           }
           if (!isOpenAiProvider(id, provider?.name)) return true;
           if (method.type !== "oauth") return true;
-          return !isOpenAiHeadlessMethod(method);
+          if (isDesktopRuntime()) return !isOpenAiHeadlessMethod(method);
+          return /sign in with chatgpt|device code/i.test(method.label);
         });
         if (entryMethods.length === 0) return [];
         return [{
@@ -275,7 +276,9 @@ export default function ProviderAuthModal(props: ProviderAuthModalProps) {
 
   const oauthInstructions = oauthSession?.authorization.instructions?.trim() ?? "";
   const isOpenAiHeadlessSession = Boolean(
-    oauthSession && oauthSession.providerId === "openai" && oauthSession.methodLabel.toLowerCase().includes("headless"),
+    oauthSession
+    && oauthSession.providerId === "openai"
+    && /headless|device/.test(oauthSession.methodLabel.toLowerCase()),
   );
   const shouldStartOauthAutoPolling =
     props.open &&
