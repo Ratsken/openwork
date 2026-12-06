@@ -3,6 +3,10 @@
   "permission": "allow",
   "plugin": ["opencode-chrome-devtools@1.0.4"],
   "mcp": {
+    "muuster-intel": {
+      "type": "local",
+      "command": ["/usr/bin/python3", "-B", "/home/kennedy/mcp-servers/muuster_intel_mcp.py"]
+    },
     "openwork": {
       "type": "remote",
       "enabled": true,
